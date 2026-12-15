@@ -13,8 +13,7 @@
             "sdkconfig_append": [
                 "CONFIG_LCD_ILI9341_240X320_NO_IPS=y",
                 "CONFIG_USE_MULTILINE_CHAT_MESSAGE=y",
-                "CONFIG_USE_AUDIO_PROCESSOR=y",
-                "CONFIG_USE_SERVER_AEC=y"
+                "CONFIG_USE_AUDIO_PROCESSOR=y"
             ]
         },
         {
@@ -22,8 +21,7 @@
             "sdkconfig_append": [
                 "CONFIG_LCD_ST7789_240X320_NO_IPS=y",
                 "CONFIG_USE_MULTILINE_CHAT_MESSAGE=y",
-                "CONFIG_USE_AUDIO_PROCESSOR=y",
-                "CONFIG_USE_SERVER_AEC=y"
+                "CONFIG_USE_AUDIO_PROCESSOR=y"
             ]
         }
     ]
