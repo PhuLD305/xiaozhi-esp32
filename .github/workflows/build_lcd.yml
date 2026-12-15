@@ -1,0 +1,33 @@
+name: Build Custom 2.8 LCD DualMic Touch
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - bread-compact-wifi-lcd-ili9341
+          - bread-compact-wifi-lcd-st7789
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build variant
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py bread-compact-wifi-lcd --name "${{ matrix.variant }}" --language vi-VN --wake-word wn9_hiesp
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: xiaozhi_${{ matrix.variant }}
+          path: build/merged-binary.bin
+          if-no-files-found: error
