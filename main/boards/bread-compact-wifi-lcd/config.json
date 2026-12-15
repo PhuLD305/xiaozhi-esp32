@@ -7,6 +7,24 @@
             "sdkconfig_append": [
                 "CONFIG_LCD_ST7789_240X320=y"
             ]
+        },
+        {
+            "name": "bread-compact-wifi-lcd-ili9341",
+            "sdkconfig_append": [
+                "CONFIG_LCD_ILI9341_240X320_NO_IPS=y",
+                "CONFIG_USE_MULTILINE_CHAT_MESSAGE=y",
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_SERVER_AEC=y"
+            ]
+        },
+        {
+            "name": "bread-compact-wifi-lcd-st7789",
+            "sdkconfig_append": [
+                "CONFIG_LCD_ST7789_240X320_NO_IPS=y",
+                "CONFIG_USE_MULTILINE_CHAT_MESSAGE=y",
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_SERVER_AEC=y"
+            ]
         }
     ]
 }

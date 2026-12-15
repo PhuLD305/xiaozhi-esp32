@@ -10,11 +10,15 @@
 #include "led/single_led.h"
 
 #include <esp_log.h>
+#include <esp_lvgl_port.h>
+#include <esp_rom_sys.h>
+#include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <driver/spi_common.h>
+#include <algorithm>
 
 #if defined(LCD_TYPE_ILI9341_SERIAL)
 #include "esp_lcd_ili9341.h"
@@ -56,12 +60,77 @@ static const gc9a01_lcd_init_cmd_t gc9107_lcd_init_cmds[] = {
     {0xba, (uint8_t[]){0xFF, 0xFF}, 2, 0},
 };
 #endif
- 
+
 #define TAG "CompactWifiBoardLCD"
+
+namespace {
+uint16_t Xpt2046ReadChannel(uint8_t cmd) {
+    gpio_set_level(TOUCH_XPT2046_CS_GPIO, 0);
+    for (int i = 7; i >= 0; i--) {
+        gpio_set_level(TOUCH_XPT2046_MOSI_GPIO, (cmd >> i) & 1);
+        esp_rom_delay_us(1);
+        gpio_set_level(TOUCH_XPT2046_CLK_GPIO, 1);
+        esp_rom_delay_us(1);
+        gpio_set_level(TOUCH_XPT2046_CLK_GPIO, 0);
+    }
+    gpio_set_level(TOUCH_XPT2046_MOSI_GPIO, 0);
+    esp_rom_delay_us(2);
+    uint16_t val = 0;
+    for (int i = 0; i < 16; i++) {
+        gpio_set_level(TOUCH_XPT2046_CLK_GPIO, 1);
+        esp_rom_delay_us(1);
+        val = (val << 1) | (gpio_get_level(TOUCH_XPT2046_MISO_GPIO) ? 1 : 0);
+        gpio_set_level(TOUCH_XPT2046_CLK_GPIO, 0);
+        esp_rom_delay_us(1);
+    }
+    gpio_set_level(TOUCH_XPT2046_CS_GPIO, 1);
+    return (val >> 4) & 0x0FFF;
+}
+
+void Xpt2046TouchReadCb(lv_indev_t*, lv_indev_data_t* data) {
+    data->state = LV_INDEV_STATE_RELEASED;
+    if (gpio_get_level(TOUCH_XPT2046_IRQ_GPIO) != 0) {
+        return;
+    }
+
+    int sum_x = 0;
+    int sum_y = 0;
+    int valid = 0;
+    for (int i = 0; i < 3; i++) {
+        uint16_t rx = Xpt2046ReadChannel(0xD0);
+        uint16_t ry = Xpt2046ReadChannel(0x90);
+        if (rx > 50 && rx < 4000 && ry > 50 && ry < 4000) {
+            sum_x += rx;
+            sum_y += ry;
+            valid++;
+        }
+    }
+    if (valid < 2) {
+        return;
+    }
+
+    int raw_x = sum_x / valid;
+    int raw_y = sum_y / valid;
+    int px = (raw_x - 240) * DISPLAY_WIDTH / (3850 - 240);
+    int py = (raw_y - 240) * DISPLAY_HEIGHT / (3850 - 240);
+    px = std::clamp(px, 0, DISPLAY_WIDTH - 1);
+    py = std::clamp(py, 0, DISPLAY_HEIGHT - 1);
+    if (DISPLAY_MIRROR_X) {
+        px = (DISPLAY_WIDTH - 1) - px;
+    }
+    if (DISPLAY_MIRROR_Y) {
+        py = (DISPLAY_HEIGHT - 1) - py;
+    }
+
+    data->point.x = px;
+    data->point.y = py;
+    data->state = LV_INDEV_STATE_PRESSED;
+}
+}  // namespace
 
 class CompactWifiBoardLCD : public WifiBoard {
 private:
- 
+
     Button boot_button_;
     LcdDisplay* display_;
 
@@ -104,11 +173,11 @@ private:
         gc9a01_vendor_config_t gc9107_vendor_config = {
             .init_cmds = gc9107_lcd_init_cmds,
             .init_cmds_size = sizeof(gc9107_lcd_init_cmds) / sizeof(gc9a01_lcd_init_cmd_t),
-        };        
+        };
 #else
         ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
 #endif
-        
+
         esp_lcd_panel_reset(panel);
 
         esp_lcd_panel_init(panel);
@@ -120,6 +189,39 @@ private:
 #endif
         display_ = new SpiLcdDisplay(panel_io, panel,
                                     DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+    }
+
+    void InitializeTouch() {
+        gpio_config_t out_cfg = {
+            .pin_bit_mask = (1ULL << TOUCH_XPT2046_CS_GPIO) | (1ULL << TOUCH_XPT2046_MOSI_GPIO) |
+                            (1ULL << TOUCH_XPT2046_CLK_GPIO),
+            .mode = GPIO_MODE_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        ESP_ERROR_CHECK(gpio_config(&out_cfg));
+        gpio_set_level(TOUCH_XPT2046_CS_GPIO, 1);
+        gpio_set_level(TOUCH_XPT2046_CLK_GPIO, 0);
+        gpio_set_level(TOUCH_XPT2046_MOSI_GPIO, 0);
+
+        gpio_config_t in_cfg = {
+            .pin_bit_mask = (1ULL << TOUCH_XPT2046_MISO_GPIO) | (1ULL << TOUCH_XPT2046_IRQ_GPIO),
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_ENABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        ESP_ERROR_CHECK(gpio_config(&in_cfg));
+
+        if (lvgl_port_lock(1000)) {
+            lv_indev_t* indev = lv_indev_create();
+            lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+            lv_indev_set_read_cb(indev, Xpt2046TouchReadCb);
+            lv_indev_set_disp(indev, lv_display_get_default());
+            lvgl_port_unlock();
+            ESP_LOGI(TAG, "XPT2046 touch registered");
+        }
     }
 
     void InitializeButtons() {
@@ -143,12 +245,13 @@ public:
         boot_button_(BOOT_BUTTON_GPIO) {
         InitializeSpi();
         InitializeLcdDisplay();
+        InitializeTouch();
         InitializeButtons();
         InitializeTools();
         if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
             GetBacklight()->RestoreBrightness();
         }
-        
+
     }
 
     virtual Led* GetLed() override {
@@ -158,8 +261,14 @@ public:
 
     virtual AudioCodec* GetAudioCodec() override {
 #ifdef AUDIO_I2S_METHOD_SIMPLEX
+#ifdef AUDIO_INPUT_DUAL_MIC
+        static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+            AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT, I2S_STD_SLOT_LEFT,
+            AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN, I2S_STD_SLOT_BOTH, true);
+#else
         static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT, AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
+#endif
 #else
         static NoAudioCodecDuplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN);
