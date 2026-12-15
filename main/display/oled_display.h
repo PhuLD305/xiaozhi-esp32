@@ -6,6 +6,8 @@
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 
+#include <string>
+
 class OledDisplay : public LvglDisplay {
 private:
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
@@ -20,12 +22,23 @@ private:
     lv_obj_t* side_bar_ = nullptr;
     lv_obj_t* emotion_label_ = nullptr;
     lv_obj_t* chat_message_label_ = nullptr;
+    lv_obj_t* idle_info_label_ = nullptr;
+
+    bool has_chat_message_ = false;
+    bool weather_task_started_ = false;
+    int last_oled_clock_min_ = -1;
+    std::string weather_summary_;
+    std::string weather_city_;
+    std::string idle_date_text_;
 
     virtual bool Lock(int timeout_ms = 0) override;
     virtual void Unlock() override;
 
     void SetupUI_128x64();
     void SetupUI_128x32();
+    void UpdateIdlePanelLocked();
+    void SetWeatherInfo(const std::string& summary, const std::string& city);
+    static void WeatherTask(void* arg);
 
 public:
     OledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel, int width,
@@ -33,6 +46,7 @@ public:
     ~OledDisplay();
 
     virtual void SetupUI() override;
+    virtual void UpdateStatusBar(bool update_all = false) override;
     virtual void SetChatMessage(const char* role, const char* content) override;
     virtual void RemoveChatMessage(const char* role, const char* content) override;
     virtual bool SetEmotion(const char* emotion) override;

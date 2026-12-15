@@ -1,15 +1,24 @@
 #include "oled_display.h"
+#include "application.h"
 #include "assets/lang_config.h"
+#include "board.h"
 #include "lvgl_font.h"
 #include "lvgl_theme.h"
 #include "settings.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
 #include <string>
+#include <time.h>
 
+#include <cJSON.h>
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <material_symbols.h>
 #include <noto_emoji.h>
 
@@ -19,6 +28,46 @@ LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 LV_FONT_DECLARE(BUILTIN_ICON_FONT);
 LV_FONT_DECLARE(font_material_symbols_30_1);
 LV_FONT_DECLARE(font_noto_emoji_30_1);
+
+namespace {
+const char* WeatherCodeToVi(int code) {
+    if (code == 0) {
+        return "Quang đãng";
+    }
+    if (code <= 3) {
+        return "Có mây";
+    }
+    if (code == 45 || code == 48) {
+        return "Sương mù";
+    }
+    if (code >= 51 && code <= 57) {
+        return "Mưa phùn";
+    }
+    if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) {
+        return "Có mưa";
+    }
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
+        return "Có tuyết";
+    }
+    if (code >= 95) {
+        return "Có dông";
+    }
+    return "Có mây";
+}
+
+std::string NormalizeCityLabel(const std::string& raw) {
+    if (raw == "Ho Chi Minh City" || raw == "Ho Chi Minh") {
+        return "TP.HCM";
+    }
+    if (raw == "Hanoi") {
+        return "Hà Nội";
+    }
+    if (raw.size() > 8) {
+        return raw.substr(0, 8);
+    }
+    return raw;
+}
+}  // namespace
 
 OledDisplay::OledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                          int width, int height, bool mirror_x, bool mirror_y)
@@ -103,6 +152,7 @@ void OledDisplay::SetupUI() {
 }
 
 OledDisplay::~OledDisplay() {
+    idle_info_label_ = nullptr;
     if (content_ != nullptr) {
         lv_obj_del(content_);
     }
@@ -146,6 +196,182 @@ bool OledDisplay::Lock(int timeout_ms) { return lvgl_port_lock(timeout_ms); }
 
 void OledDisplay::Unlock() { lvgl_port_unlock(); }
 
+void OledDisplay::UpdateIdlePanelLocked() {
+    if (content_right_ == nullptr || idle_info_label_ == nullptr || chat_message_label_ == nullptr) {
+        return;
+    }
+    if (has_chat_message_) {
+        lv_obj_add_flag(idle_info_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(chat_message_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(content_right_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    std::string line1 = weather_summary_;
+    std::string line2;
+    if (!weather_city_.empty() && !idle_date_text_.empty()) {
+        line2 = weather_city_ + " " + idle_date_text_;
+    } else if (!idle_date_text_.empty()) {
+        line2 = idle_date_text_;
+    } else {
+        line2 = weather_city_;
+    }
+
+    std::string text;
+    if (!line1.empty() && !line2.empty()) {
+        text = line1 + "\n" + line2;
+    } else if (!line1.empty()) {
+        text = line1;
+    } else {
+        text = line2;
+    }
+
+    lv_obj_add_flag(chat_message_label_, LV_OBJ_FLAG_HIDDEN);
+    if (text.empty()) {
+        lv_obj_add_flag(idle_info_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(content_right_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_label_set_text(idle_info_label_, text.c_str());
+        lv_obj_remove_flag(idle_info_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(content_right_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void OledDisplay::SetWeatherInfo(const std::string& summary, const std::string& city) {
+    DisplayLockGuard lock(this);
+    weather_summary_ = summary;
+    weather_city_ = city;
+    UpdateIdlePanelLocked();
+}
+
+void OledDisplay::WeatherTask(void* arg) {
+    auto* self = static_cast<OledDisplay*>(arg);
+    double lat = 21.0285;
+    double lon = 105.8542;
+    std::string city = "Hà Nội";
+    bool geo_resolved = false;
+
+    while (true) {
+        auto network = Board::GetInstance().GetNetwork();
+        if (network != nullptr) {
+            if (!geo_resolved) {
+                auto http = network->CreateHttp(0);
+                if (http) {
+                    http->SetHeader("User-Agent", "xiaozhi-esp32");
+                    if (http->Open("GET", "http://ip-api.com/json/?fields=status,city,lat,lon")) {
+                        auto sc = http->GetStatusCode();
+                        if (sc && *sc == 200) {
+                            std::string body = http->ReadAll();
+                            cJSON* root = cJSON_Parse(body.c_str());
+                            if (root != nullptr) {
+                                cJSON* st = cJSON_GetObjectItem(root, "status");
+                                cJSON* jlat = cJSON_GetObjectItem(root, "lat");
+                                cJSON* jlon = cJSON_GetObjectItem(root, "lon");
+                                cJSON* jcity = cJSON_GetObjectItem(root, "city");
+                                if (cJSON_IsString(st) && strcmp(st->valuestring, "success") == 0 &&
+                                    cJSON_IsNumber(jlat) && cJSON_IsNumber(jlon)) {
+                                    lat = jlat->valuedouble;
+                                    lon = jlon->valuedouble;
+                                    if (cJSON_IsString(jcity) && jcity->valuestring[0] != '\0') {
+                                        city = NormalizeCityLabel(jcity->valuestring);
+                                    }
+                                    geo_resolved = true;
+                                }
+                                cJSON_Delete(root);
+                            }
+                        }
+                        http->Close();
+                    }
+                }
+            }
+
+            char url[192];
+            snprintf(url, sizeof(url),
+                     "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code&timezone=auto",
+                     lat, lon);
+            bool ok = false;
+            auto http = network->CreateHttp(0);
+            if (http) {
+                http->SetHeader("User-Agent", "xiaozhi-esp32");
+                if (http->Open("GET", url)) {
+                    auto sc = http->GetStatusCode();
+                    if (sc && *sc == 200) {
+                        std::string body = http->ReadAll();
+                        cJSON* root = cJSON_Parse(body.c_str());
+                        if (root != nullptr) {
+                            cJSON* cur = cJSON_GetObjectItem(root, "current");
+                            if (cJSON_IsObject(cur)) {
+                                cJSON* temp = cJSON_GetObjectItem(cur, "temperature_2m");
+                                cJSON* wcode = cJSON_GetObjectItem(cur, "weather_code");
+                                if (cJSON_IsNumber(temp)) {
+                                    int code = cJSON_IsNumber(wcode) ? wcode->valueint : 3;
+                                    char summary_buf[48];
+                                    snprintf(summary_buf, sizeof(summary_buf), "%.0f°C %s",
+                                             temp->valuedouble, WeatherCodeToVi(code));
+                                    std::string summary(summary_buf);
+                                    std::string city_copy = city;
+                                    Application::GetInstance().Schedule([self, summary, city_copy]() {
+                                        self->SetWeatherInfo(summary, city_copy);
+                                    });
+                                    ok = true;
+                                }
+                            }
+                            cJSON_Delete(root);
+                        }
+                    }
+                    http->Close();
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(ok ? 30 * 60 * 1000 : 60 * 1000));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(10 * 1000));
+        }
+    }
+}
+
+void OledDisplay::UpdateStatusBar(bool update_all) {
+    LvglDisplay::UpdateStatusBar(update_all);
+
+    auto& app = Application::GetInstance();
+    if (app.GetDeviceState() != kDeviceStateIdle) {
+        last_oled_clock_min_ = -1;
+        return;
+    }
+
+    time_t now = time(NULL);
+    struct tm tm_now_buf {};
+    struct tm* tm_now = localtime_r(&now, &tm_now_buf);
+    if (tm_now == nullptr || tm_now->tm_year < 2025 - 1900) {
+        return;
+    }
+
+    if (!weather_task_started_ && height_ == 64) {
+        weather_task_started_ = true;
+        xTaskCreate(WeatherTask, "weather_task", 6144, this, 2, nullptr);
+    }
+
+    int cur_min = tm_now->tm_hour * 60 + tm_now->tm_min;
+    if (update_all || cur_min != last_oled_clock_min_) {
+        last_oled_clock_min_ = cur_min;
+        if (height_ == 64) {
+            char status_buf[24];
+            snprintf(status_buf, sizeof(status_buf), "%02d/%02d %02d:%02d",
+                     tm_now->tm_mday, tm_now->tm_mon + 1, tm_now->tm_hour, tm_now->tm_min);
+            SetStatus(status_buf);
+
+            char date_buf[24];
+            snprintf(date_buf, sizeof(date_buf), "%02d/%02d",
+                     tm_now->tm_mday, tm_now->tm_mon + 1);
+            std::string new_date(date_buf);
+            if (new_date != idle_date_text_) {
+                DisplayLockGuard lock(this);
+                idle_date_text_ = new_date;
+                UpdateIdlePanelLocked();
+            }
+        }
+    }
+}
+
 void OledDisplay::SetChatMessage(const char* role, const char* content) {
     DisplayLockGuard lock(this);
     if (chat_message_label_ == nullptr) {
@@ -153,18 +379,21 @@ void OledDisplay::SetChatMessage(const char* role, const char* content) {
     }
 
     // Replace all newlines with spaces
-    std::string content_str = content;
+    std::string content_str = content != nullptr ? content : "";
     std::replace(content_str.begin(), content_str.end(), '\n', ' ');
 
     lv_anim_delete(chat_message_label_, nullptr);
     if (content_right_ == nullptr) {
         lv_label_set_text(chat_message_label_, content_str.c_str());
     } else {
-        if (content == nullptr || content[0] == '\0') {
-            lv_obj_add_flag(content_right_, LV_OBJ_FLAG_HIDDEN);
+        if (content_str.empty()) {
+            has_chat_message_ = false;
+            lv_label_set_text(chat_message_label_, "");
+            UpdateIdlePanelLocked();
         } else {
+            has_chat_message_ = true;
             lv_label_set_text(chat_message_label_, content_str.c_str());
-            lv_obj_remove_flag(content_right_, LV_OBJ_FLAG_HIDDEN);
+            UpdateIdlePanelLocked();
         }
     }
 }
@@ -183,7 +412,8 @@ void OledDisplay::RemoveChatMessage(const char* role, const char* content) {
     lv_anim_delete(chat_message_label_, nullptr);
     lv_label_set_text(chat_message_label_, "");
     if (content_right_ != nullptr) {
-        lv_obj_add_flag(content_right_, LV_OBJ_FLAG_HIDDEN);
+        has_chat_message_ = false;
+        UpdateIdlePanelLocked();
     }
 }
 
@@ -299,6 +529,15 @@ void OledDisplay::SetupUI_128x64() {
     lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_width(chat_message_label_, width_ - 32);
     lv_obj_set_style_pad_top(chat_message_label_, 14, 0);
+
+    idle_info_label_ = lv_label_create(content_right_);
+    lv_label_set_text(idle_info_label_, "");
+    lv_label_set_long_mode(idle_info_label_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(idle_info_label_, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_width(idle_info_label_, width_ - 34);
+    lv_obj_set_style_pad_left(idle_info_label_, 2, 0);
+    lv_obj_set_style_pad_top(idle_info_label_, 4, 0);
+    lv_obj_add_flag(idle_info_label_, LV_OBJ_FLAG_HIDDEN);
 
     // Start scrolling subtitle after a delay
     static lv_anim_t a;
