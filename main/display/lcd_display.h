@@ -8,6 +8,7 @@
 #include <esp_lcd_panel_ops.h>
 #include <atomic>
 #include <memory>
+#include <string>
 
 #define PREVIEW_IMAGE_DURATION_MS 5000
 
@@ -30,12 +31,25 @@ protected:
     bool emotion_uses_image_ = false;
     lv_obj_t* emoji_box_ = nullptr;
     lv_obj_t* chat_message_label_ = nullptr;
+    lv_obj_t* idle_card_ = nullptr;
+    lv_obj_t* idle_weather_label_ = nullptr;
+    lv_obj_t* idle_date_label_ = nullptr;
+    lv_obj_t* touch_bar_ = nullptr;
     esp_timer_handle_t preview_timer_ = nullptr;
     std::unique_ptr<LvglImage> preview_image_cached_ = nullptr;
     bool hide_subtitle_ = false;  // Control whether to hide chat messages/subtitles
 
+    bool weather_task_started_ = false;
+    int last_lcd_clock_min_ = -1;
+    std::string weather_summary_;
+    std::string weather_city_;
+    std::string idle_date_text_;
+
     void InitializeLcdThemes();
     void ShowEmotion();
+    void UpdateIdleWidgetsLocked();
+    void SetWeatherInfo(const std::string& summary, const std::string& city);
+    static void WeatherTask(void* arg);
     virtual bool Lock(int timeout_ms = 0) override;
     virtual void Unlock() override;
 
@@ -46,6 +60,7 @@ protected:
 
 public:
     ~LcdDisplay();
+    virtual void UpdateStatusBar(bool update_all = false) override;
     virtual bool SetEmotion(const char* emotion) override;
     virtual void SetChatMessage(const char* role, const char* content) override;
     virtual void RemoveChatMessage(const char* role, const char* content) override;

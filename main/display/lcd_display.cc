@@ -1,4 +1,4 @@
-#include "lcd_display.h"
+﻿#include "lcd_display.h"
 #include "assets/lang_config.h"
 #include "gif/lvgl_gif.h"
 #include "lvgl_theme.h"
@@ -13,12 +13,57 @@
 #include <noto_emoji.h>
 #include <src/misc/cache/lv_cache.h>
 #include <algorithm>
+#include <cJSON.h>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <time.h>
 #include <vector>
 
+#include "application.h"
+#include "audio_codec.h"
 #include "board.h"
 
 #define TAG "LcdDisplay"
+
+namespace {
+const char* LcdWeatherCodeToVi(int code) {
+    if (code == 0) {
+        return "Trời quang";
+    }
+    if (code <= 3) {
+        return "Có mây";
+    }
+    if (code == 45 || code == 48) {
+        return "Sương mù";
+    }
+    if (code >= 51 && code <= 57) {
+        return "Mưa phùn";
+    }
+    if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) {
+        return "Có mưa";
+    }
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
+        return "Có tuyết";
+    }
+    if (code >= 95) {
+        return "Có dông";
+    }
+    return "Nhiều mây";
+}
+
+std::string NormalizeLcdCityLabel(const std::string& raw) {
+    if (raw == "Ho Chi Minh City" || raw == "Ho Chi Minh") {
+        return "TP.HCM";
+    }
+    if (raw == "Hanoi") {
+        return "Hà Nội";
+    }
+    return raw;
+}
+}  // namespace
 
 LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 LV_FONT_DECLARE(BUILTIN_ICON_FONT);
@@ -356,6 +401,12 @@ LcdDisplay::~LcdDisplay() {
     if (bottom_bar_ != nullptr) {
         lv_obj_del(bottom_bar_);
     }
+    if (idle_card_ != nullptr) {
+        lv_obj_del(idle_card_);
+    }
+    if (touch_bar_ != nullptr) {
+        lv_obj_del(touch_bar_);
+    }
     if (status_bar_ != nullptr) {
         lv_obj_del(status_bar_);
     }
@@ -383,6 +434,175 @@ LcdDisplay::~LcdDisplay() {
 bool LcdDisplay::Lock(int timeout_ms) { return lvgl_port_lock(timeout_ms); }
 
 void LcdDisplay::Unlock() { lvgl_port_unlock(); }
+
+void LcdDisplay::UpdateIdleWidgetsLocked() {
+    if (idle_card_ == nullptr || touch_bar_ == nullptr) {
+        return;
+    }
+    bool subtitle_visible =
+        (bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN));
+    if (subtitle_visible) {
+        lv_obj_add_flag(touch_bar_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(idle_card_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    lv_obj_remove_flag(touch_bar_, LV_OBJ_FLAG_HIDDEN);
+
+    if (weather_summary_.empty() && idle_date_text_.empty()) {
+        lv_obj_add_flag(idle_card_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    if (idle_weather_label_ != nullptr) {
+        std::string wtext = weather_summary_.empty() ? "Đang tải thời tiết..." : weather_summary_;
+        if (!weather_city_.empty() && !weather_summary_.empty()) {
+            wtext = weather_city_ + " · " + weather_summary_;
+        }
+        lv_label_set_text(idle_weather_label_, wtext.c_str());
+    }
+    if (idle_date_label_ != nullptr) {
+        lv_label_set_text(idle_date_label_, idle_date_text_.c_str());
+    }
+    lv_obj_remove_flag(idle_card_, LV_OBJ_FLAG_HIDDEN);
+}
+
+void LcdDisplay::SetWeatherInfo(const std::string& summary, const std::string& city) {
+    DisplayLockGuard lock(this);
+    weather_summary_ = summary;
+    weather_city_ = city;
+    UpdateIdleWidgetsLocked();
+}
+
+void LcdDisplay::WeatherTask(void* arg) {
+    auto* self = static_cast<LcdDisplay*>(arg);
+    double lat = 21.0285;
+    double lon = 105.8542;
+    std::string city = "Hà Nội";
+    bool geo_resolved = false;
+
+    while (true) {
+        auto network = Board::GetInstance().GetNetwork();
+        if (network != nullptr) {
+            if (!geo_resolved) {
+                auto http = network->CreateHttp(0);
+                if (http) {
+                    http->SetHeader("User-Agent", "xiaozhi-esp32");
+                    if (http->Open("GET", "http://ip-api.com/json/?fields=status,city,lat,lon")) {
+                        auto sc = http->GetStatusCode();
+                        if (sc && *sc == 200) {
+                            std::string body = http->ReadAll();
+                            cJSON* root = cJSON_Parse(body.c_str());
+                            if (root != nullptr) {
+                                cJSON* st = cJSON_GetObjectItem(root, "status");
+                                cJSON* jlat = cJSON_GetObjectItem(root, "lat");
+                                cJSON* jlon = cJSON_GetObjectItem(root, "lon");
+                                cJSON* jcity = cJSON_GetObjectItem(root, "city");
+                                if (cJSON_IsString(st) && strcmp(st->valuestring, "success") == 0 &&
+                                    cJSON_IsNumber(jlat) && cJSON_IsNumber(jlon)) {
+                                    lat = jlat->valuedouble;
+                                    lon = jlon->valuedouble;
+                                    if (cJSON_IsString(jcity) && jcity->valuestring[0] != '\0') {
+                                        city = NormalizeLcdCityLabel(jcity->valuestring);
+                                    }
+                                    geo_resolved = true;
+                                }
+                                cJSON_Delete(root);
+                            }
+                        }
+                        http->Close();
+                    }
+                }
+            }
+
+            char url[192];
+            snprintf(url, sizeof(url),
+                     "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code&timezone=auto",
+                     lat, lon);
+            bool ok = false;
+            auto http = network->CreateHttp(0);
+            if (http) {
+                http->SetHeader("User-Agent", "xiaozhi-esp32");
+                if (http->Open("GET", url)) {
+                    auto sc = http->GetStatusCode();
+                    if (sc && *sc == 200) {
+                        std::string body = http->ReadAll();
+                        cJSON* root = cJSON_Parse(body.c_str());
+                        if (root != nullptr) {
+                            cJSON* cur = cJSON_GetObjectItem(root, "current");
+                            if (cJSON_IsObject(cur)) {
+                                cJSON* temp = cJSON_GetObjectItem(cur, "temperature_2m");
+                                cJSON* wcode = cJSON_GetObjectItem(cur, "weather_code");
+                                if (cJSON_IsNumber(temp)) {
+                                    int code = cJSON_IsNumber(wcode) ? wcode->valueint : 3;
+                                    char summary_buf[48];
+                                    snprintf(summary_buf, sizeof(summary_buf), "%.0f°C · %s",
+                                             temp->valuedouble, LcdWeatherCodeToVi(code));
+                                    std::string summary(summary_buf);
+                                    std::string city_copy = city;
+                                    Application::GetInstance().Schedule([self, summary, city_copy]() {
+                                        self->SetWeatherInfo(summary, city_copy);
+                                    });
+                                    ok = true;
+                                }
+                            }
+                            cJSON_Delete(root);
+                        }
+                    }
+                    http->Close();
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(ok ? 30 * 60 * 1000 : 60 * 1000));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(10 * 1000));
+        }
+    }
+}
+
+void LcdDisplay::UpdateStatusBar(bool update_all) {
+    LvglDisplay::UpdateStatusBar(update_all);
+
+    auto& app = Application::GetInstance();
+    if (app.GetDeviceState() != kDeviceStateIdle) {
+        last_lcd_clock_min_ = -1;
+        return;
+    }
+
+    time_t now = time(NULL);
+    struct tm tm_now_buf {};
+    struct tm* tm_now = localtime_r(&now, &tm_now_buf);
+    if (tm_now == nullptr || tm_now->tm_year < 2025 - 1900) {
+        return;
+    }
+
+    if (!weather_task_started_ && idle_card_ != nullptr) {
+        weather_task_started_ = true;
+        xTaskCreate(WeatherTask, "weather_task", 6144, this, 2, nullptr);
+    }
+
+    int cur_min = tm_now->tm_hour * 60 + tm_now->tm_min;
+    if (update_all || cur_min != last_lcd_clock_min_) {
+        last_lcd_clock_min_ = cur_min;
+        char status_buf[24];
+        snprintf(status_buf, sizeof(status_buf), "%02d/%02d  %02d:%02d",
+                 tm_now->tm_mday, tm_now->tm_mon + 1, tm_now->tm_hour, tm_now->tm_min);
+        SetStatus(status_buf);
+
+        static const char* kWeekdays[] = {"CN", "Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7"};
+        const char* wday = (tm_now->tm_wday >= 0 && tm_now->tm_wday < 7)
+                               ? kWeekdays[tm_now->tm_wday]
+                               : "";
+        char date_buf[36];
+        snprintf(date_buf, sizeof(date_buf), "%s, %02d/%02d/%04d",
+                 wday, tm_now->tm_mday, tm_now->tm_mon + 1, tm_now->tm_year + 1900);
+        std::string new_date(date_buf);
+        if (new_date != idle_date_text_) {
+            DisplayLockGuard lock(this);
+            idle_date_text_ = new_date;
+            UpdateIdleWidgetsLocked();
+        }
+    }
+}
 
 void LcdDisplay::ShowEmotion() {
     // Message cleanup must restore the selected renderer, not the boot logo.
@@ -936,7 +1156,12 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_bg_opa(emoji_box_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(emoji_box_, 0, 0);
     lv_obj_set_style_border_width(emoji_box_, 0, 0);
-    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, -34);
+    lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(
+        emoji_box_,
+        [](lv_event_t*) { Application::GetInstance().ToggleChatState(); },
+        LV_EVENT_CLICKED, nullptr);
 
     emoji_label_ = lv_label_create(emoji_box_);
     lv_obj_set_style_text_font(emoji_label_, large_icon_font, 0);
@@ -1084,6 +1309,107 @@ void LcdDisplay::SetupUI() {
     lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);  // Hide until there is content
 #endif
 
+    /* Idle weather & date card */
+    idle_card_ = lv_obj_create(screen);
+    lv_obj_set_size(idle_card_, LV_HOR_RES - 16, LV_SIZE_CONTENT);
+    lv_obj_set_style_radius(idle_card_, 10, 0);
+    lv_obj_set_style_bg_color(idle_card_, lvgl_theme->chat_background_color(), 0);
+    lv_obj_set_style_bg_opa(idle_card_, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(idle_card_, 1, 0);
+    lv_obj_set_style_border_color(idle_card_, lvgl_theme->border_color(), 0);
+    lv_obj_set_style_pad_top(idle_card_, 6, 0);
+    lv_obj_set_style_pad_bottom(idle_card_, 6, 0);
+    lv_obj_set_style_pad_left(idle_card_, 8, 0);
+    lv_obj_set_style_pad_right(idle_card_, 8, 0);
+    lv_obj_set_style_pad_row(idle_card_, 2, 0);
+    lv_obj_set_flex_flow(idle_card_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(idle_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_scrollbar_mode(idle_card_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_align(idle_card_, LV_ALIGN_BOTTOM_MID, 0, -48);
+    lv_obj_add_flag(idle_card_, LV_OBJ_FLAG_HIDDEN);
+
+    idle_weather_label_ = lv_label_create(idle_card_);
+    lv_obj_set_width(idle_weather_label_, LV_HOR_RES - 36);
+    lv_obj_set_style_text_align(idle_weather_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(idle_weather_label_, lvgl_theme->text_color(), 0);
+    lv_label_set_text(idle_weather_label_, "Đang tải thời tiết...");
+
+    idle_date_label_ = lv_label_create(idle_card_);
+    lv_obj_set_width(idle_date_label_, LV_HOR_RES - 36);
+    lv_obj_set_style_text_align(idle_date_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(idle_date_label_, lvgl_theme->text_color(), 0);
+    lv_label_set_text(idle_date_label_, "");
+
+    /* Touch control bar */
+    touch_bar_ = lv_obj_create(screen);
+    lv_obj_set_size(touch_bar_, LV_HOR_RES - 12, 36);
+    lv_obj_set_style_bg_opa(touch_bar_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(touch_bar_, 0, 0);
+    lv_obj_set_style_pad_all(touch_bar_, 0, 0);
+    lv_obj_set_flex_flow(touch_bar_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(touch_bar_, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_scrollbar_mode(touch_bar_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_align(touch_bar_, LV_ALIGN_BOTTOM_MID, 0, -6);
+
+    auto add_touch_btn = [&](const char* label_text, lv_event_cb_t cb) {
+        lv_obj_t* btn = lv_obj_create(touch_bar_);
+        lv_obj_set_size(btn, 52, 34);
+        lv_obj_set_style_radius(btn, 8, 0);
+        lv_obj_set_style_bg_color(btn, lvgl_theme->chat_background_color(), 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_80, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_border_color(btn, lvgl_theme->border_color(), 0);
+        lv_obj_set_style_pad_all(btn, 0, 0);
+        lv_obj_set_scrollbar_mode(btn, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, this);
+        lv_obj_t* lbl = lv_label_create(btn);
+        lv_obj_set_style_text_color(lbl, lvgl_theme->text_color(), 0);
+        lv_label_set_text(lbl, label_text);
+        lv_obj_center(lbl);
+    };
+
+    add_touch_btn("Nói", [](lv_event_t*) {
+        Application::GetInstance().ToggleChatState();
+    });
+    add_touch_btn("Vol-", [](lv_event_t* e) {
+        auto* disp = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+        Application::GetInstance().Schedule([disp]() {
+            auto codec = Board::GetInstance().GetAudioCodec();
+            if (codec != nullptr) {
+                int vol = std::max(0, codec->output_volume() - 10);
+                codec->SetOutputVolume(vol);
+                disp->ShowNotification(Lang::Strings::VOLUME + std::to_string(vol), 1500);
+            }
+        });
+    });
+    add_touch_btn("Vol+", [](lv_event_t* e) {
+        auto* disp = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+        Application::GetInstance().Schedule([disp]() {
+            auto codec = Board::GetInstance().GetAudioCodec();
+            if (codec != nullptr) {
+                int vol = std::min(100, codec->output_volume() + 10);
+                codec->SetOutputVolume(vol);
+                disp->ShowNotification(Lang::Strings::VOLUME + std::to_string(vol), 1500);
+            }
+        });
+    });
+    add_touch_btn("Màu", [](lv_event_t* e) {
+        auto* disp = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+        Application::GetInstance().Schedule([disp]() {
+            auto& tm = LvglThemeManager::GetInstance();
+            std::string next_name =
+                (disp->GetTheme() != nullptr && disp->GetTheme()->name() == "dark") ? "light"
+                                                                                    : "dark";
+            auto next_theme = tm.GetTheme(next_name);
+            if (next_theme != nullptr) {
+                disp->SetTheme(next_theme);
+            }
+        });
+    });
+
     low_battery_popup_ = lv_obj_create(screen);
     lv_obj_set_scrollbar_mode(low_battery_popup_, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_size(low_battery_popup_, LV_HOR_RES * 0.9, text_font->line_height * 2);
@@ -1166,6 +1492,7 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
         lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, 0);
     }
 #endif
+    UpdateIdleWidgetsLocked();
 }
 
 void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
@@ -1180,6 +1507,7 @@ void LcdDisplay::RemoveChatMessage(const char* role, const char* content) {
     if (bottom_bar_ != nullptr) {
         lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
     }
+    UpdateIdleWidgetsLocked();
 }
 
 void LcdDisplay::ClearChatMessages() {
@@ -1191,6 +1519,7 @@ void LcdDisplay::ClearChatMessages() {
     if (bottom_bar_ != nullptr) {
         lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
     }
+    UpdateIdleWidgetsLocked();
 }
 #endif
 
@@ -1428,6 +1757,32 @@ void LcdDisplay::SetTheme(Theme* theme) {
         lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_50, 0);
         lv_obj_set_style_bg_color(bottom_bar_, lvgl_theme->background_color(), 0);
     }
+    if (idle_card_ != nullptr) {
+        lv_obj_set_style_bg_color(idle_card_, lvgl_theme->chat_background_color(), 0);
+        lv_obj_set_style_border_color(idle_card_, lvgl_theme->border_color(), 0);
+    }
+    if (idle_weather_label_ != nullptr) {
+        lv_obj_set_style_text_color(idle_weather_label_, lvgl_theme->text_color(), 0);
+    }
+    if (idle_date_label_ != nullptr) {
+        lv_obj_set_style_text_color(idle_date_label_, lvgl_theme->text_color(), 0);
+    }
+    if (touch_bar_ != nullptr) {
+        uint32_t btn_cnt = lv_obj_get_child_cnt(touch_bar_);
+        for (uint32_t i = 0; i < btn_cnt; i++) {
+            lv_obj_t* btn = lv_obj_get_child(touch_bar_, i);
+            if (btn != nullptr) {
+                lv_obj_set_style_bg_color(btn, lvgl_theme->chat_background_color(), 0);
+                lv_obj_set_style_border_color(btn, lvgl_theme->border_color(), 0);
+                if (lv_obj_get_child_cnt(btn) > 0) {
+                    lv_obj_t* lbl = lv_obj_get_child(btn, 0);
+                    if (lbl != nullptr) {
+                        lv_obj_set_style_text_color(lbl, lvgl_theme->text_color(), 0);
+                    }
+                }
+            }
+        }
+    }
 #endif
 
     // Update low battery popup
@@ -1454,4 +1809,6 @@ void LcdDisplay::SetHideSubtitle(bool hide) {
             }
         }
     }
+    UpdateIdleWidgetsLocked();
 }
+
