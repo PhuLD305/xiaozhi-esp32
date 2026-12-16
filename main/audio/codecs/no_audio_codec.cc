@@ -1,6 +1,8 @@
-﻿#include "no_audio_codec.h"
+#include "no_audio_codec.h"
 
 #include <esp_log.h>
+#include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -150,8 +152,9 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
     if (dual_mic) {
-        input_channels_ = 2;
+        input_channels_ = 1;
         input_reference_ = false;
+        dual_mic_mono_mix_ = true;
     }
 
     // Create a new channel for speaker
@@ -232,7 +235,7 @@ int NoAudioCodec::Write(const int16_t* data, int samples) {
     // volume_factor_: 0-65536
     int32_t volume_factor = pow(double(output_volume_) / 100.0, 2) * 65536;
     for (int i = 0; i < samples; i++) {
-        int64_t temp = int64_t(data[i]) * volume_factor; // ä½¿ç”¨ int64_t è¿›è¡Œä¹˜æ³•è¿ç®—
+        int64_t temp = int64_t(data[i]) * volume_factor; // ä½¿ç”¨ int64_t è¿›è¡Œä¹˜æ³•è¿ ç®—
         if (temp > INT32_MAX) {
             buffer[i] = INT32_MAX;
         } else if (temp < INT32_MIN) {
@@ -248,8 +251,69 @@ int NoAudioCodec::Write(const int16_t* data, int samples) {
 }
 
 int NoAudioCodec::Read(int16_t* dest, int samples) {
-    size_t bytes_read;
+    size_t bytes_read = 0;
     constexpr uint32_t kReadTimeoutMs = 200;
+
+    if (dual_mic_mono_mix_) {
+        std::vector<int32_t> bit32_buffer(samples * 2);
+        if (i2s_channel_read(rx_handle_, bit32_buffer.data(), samples * 2 * sizeof(int32_t), &bytes_read, kReadTimeoutMs) != ESP_OK) {
+            return 0;
+        }
+        int frames = static_cast<int>(bytes_read / (2 * sizeof(int32_t)));
+        if (frames <= 0) {
+            return 0;
+        }
+
+        int32_t l_min = INT32_MAX;
+        int32_t l_max = INT32_MIN;
+        int32_t r_min = INT32_MAX;
+        int32_t r_max = INT32_MIN;
+
+        for (int i = 0; i < frames; i++) {
+            int32_t raw_l = bit32_buffer[2 * i] >> 12;
+            int32_t raw_r = bit32_buffer[2 * i + 1] >> 12;
+            dc_l_q11_ += raw_l - (dc_l_q11_ >> 11);
+            dc_r_q11_ += raw_r - (dc_r_q11_ >> 11);
+            int32_t ac_l = raw_l - static_cast<int32_t>(dc_l_q11_ >> 11);
+            int32_t ac_r = raw_r - static_cast<int32_t>(dc_r_q11_ >> 11);
+            bit32_buffer[2 * i] = ac_l;
+            bit32_buffer[2 * i + 1] = ac_r;
+            if (ac_l < l_min) l_min = ac_l;
+            if (ac_l > l_max) l_max = ac_l;
+            if (ac_r < r_min) r_min = ac_r;
+            if (ac_r > r_max) r_max = ac_r;
+        }
+
+        int32_t l_span = l_max - l_min;
+        int32_t r_span = r_max - r_min;
+        l_peak_ema_ = std::max(l_span, l_peak_ema_ - (l_peak_ema_ >> 7));
+        r_peak_ema_ = std::max(r_span, r_peak_ema_ - (r_peak_ema_ >> 7));
+
+        int mode = 0;
+        if (l_peak_ema_ >= 16 && r_peak_ema_ >= 16 &&
+            l_peak_ema_ * 8 >= r_peak_ema_ && r_peak_ema_ * 8 >= l_peak_ema_) {
+            mode = 0;
+        } else if (l_peak_ema_ >= r_peak_ema_) {
+            mode = 1;
+        } else {
+            mode = 2;
+        }
+
+        for (int i = 0; i < frames; i++) {
+            int32_t ac_l = bit32_buffer[2 * i];
+            int32_t ac_r = bit32_buffer[2 * i + 1];
+            int32_t value = (mode == 0) ? ((ac_l + ac_r) / 2) : ((mode == 1) ? ac_l : ac_r);
+            dest[i] = (value > INT16_MAX) ? INT16_MAX : (value < -INT16_MAX) ? -INT16_MAX : static_cast<int16_t>(value);
+        }
+
+        if (++dual_mic_log_cnt_ % 500 == 1) {
+            ESP_LOGI(TAG, "DualMic L[span=%ld ema=%ld dc=%ld] R[span=%ld ema=%ld dc=%ld] sel=%s",
+                     static_cast<long>(l_span), static_cast<long>(l_peak_ema_), static_cast<long>(dc_l_q11_ >> 11),
+                     static_cast<long>(r_span), static_cast<long>(r_peak_ema_), static_cast<long>(dc_r_q11_ >> 11),
+                     mode == 0 ? "L+R" : (mode == 1 ? "L" : "R"));
+        }
+        return frames;
+    }
 
     std::vector<int32_t> bit32_buffer(samples);
     if (i2s_channel_read(rx_handle_, bit32_buffer.data(), samples * sizeof(int32_t), &bytes_read, kReadTimeoutMs) != ESP_OK) {
@@ -377,7 +441,7 @@ NoAudioCodecSimplexPdm::NoAudioCodecSimplexPdm(int input_sample_rate, int output
 int NoAudioCodecSimplexPdm::Read(int16_t* dest, int samples) {
     size_t bytes_read;
 
-    // PDM è§£è°ƒåŽçš„æ•°æ®ä½å®½ä¸º 16 ä½ï¼Œç›´æŽ¥è¯»å–åˆ°ç›®æ ‡ç¼“å†²åŒº
+    // PDM è§£è°ƒå Žçš„æ•°æ ®ä½ å®½ä¸º 16 ä½ ï¼Œç›´æŽ¥è¯»å –åˆ°ç›®æ ‡ç¼“å†²åŒº
     if (i2s_channel_read(rx_handle_, dest, samples * sizeof(int16_t), &bytes_read, portMAX_DELAY) != ESP_OK) {
         ESP_LOGE(TAG, "Read Failed!");
         return 0;
@@ -393,4 +457,3 @@ int NoAudioCodecSimplexPdm::Read(int16_t* dest, int samples) {
     }
     return samples;
 }
-
