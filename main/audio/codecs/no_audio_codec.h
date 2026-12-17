@@ -17,6 +17,7 @@ protected:
     int32_t l_peak_ema_ = 0;
     int32_t r_peak_ema_ = 0;
     uint32_t dual_mic_log_cnt_ = 0;
+    uint32_t spk_log_cnt_ = 0;
 
     virtual int Write(const int16_t* data, int samples) override;
     virtual int Read(int16_t* dest, int samples) override;
