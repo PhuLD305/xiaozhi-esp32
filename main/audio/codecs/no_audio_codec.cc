@@ -234,7 +234,12 @@ int NoAudioCodec::Write(const int16_t* data, int samples) {
     // output_volume_: 0-100
     // volume_factor_: 0-65536
     int32_t volume_factor = pow(double(output_volume_) / 100.0, 2) * 65536;
+    int32_t peak = 0;
     for (int i = 0; i < samples; i++) {
+        int32_t abs_s = data[i] < 0 ? -int32_t(data[i]) : int32_t(data[i]);
+        if (abs_s > peak) {
+            peak = abs_s;
+        }
         int64_t temp = int64_t(data[i]) * volume_factor; // ä½¿ç”¨ int64_t è¿›è¡Œä¹˜æ³•è¿ ç®—
         if (temp > INT32_MAX) {
             buffer[i] = INT32_MAX;
@@ -247,6 +252,11 @@ int NoAudioCodec::Write(const int16_t* data, int samples) {
 
     size_t bytes_written;
     ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, buffer.data(), samples * sizeof(int32_t), &bytes_written, portMAX_DELAY));
+    if (++spk_log_cnt_ % 200 == 1) {
+        ESP_LOGI(TAG, "SpkWrite samples=%d written=%u vol=%d peak=%ld",
+                 samples, static_cast<unsigned>(bytes_written / sizeof(int32_t)),
+                 output_volume_, static_cast<long>(peak));
+    }
     return bytes_written / sizeof(int32_t);
 }
 
