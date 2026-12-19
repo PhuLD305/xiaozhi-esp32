@@ -28,13 +28,13 @@ jobs:
           target = '    if normalized == "disabled":'
           patch = "\n".join([
               '    if normalized == "custom_hialex":',
-              "        custom_opts = [",
+              '        custom_opts = [',
               '            "CONFIG_WAKE_WORD_DISABLED=n",',
               '            "CONFIG_USE_ESP_WAKE_WORD=n",',
               '            "CONFIG_USE_AFE_WAKE_WORD=n",',
               '            "CONFIG_USE_CUSTOM_WAKE_WORD=y",',
-              '            \'CONFIG_CUSTOM_WAKE_WORD="HI ALEX"\',
-              '            \'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="Hi Alex"\',
+              '            \'CONFIG_CUSTOM_WAKE_WORD="HI ALEX"\',',
+              '            \'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="Hi Alex"\',',
               '            "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=15",',
               '            "CONFIG_SR_MN_CN_NONE=y",',
               '            "CONFIG_SR_MN_EN_NONE=n",',
