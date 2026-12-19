@@ -11,7 +11,6 @@ jobs:
       matrix:
         variant:
           - bread-compact-wifi-128x64
-          - bread-compact-wifi-sh1106
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:release-v6.1
@@ -19,11 +18,41 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Enable custom Hi Alex wake word in build.py
+        shell: bash
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          p = Path("scripts/build.py")
+          s = p.read_text(encoding="utf-8")
+          target = '    if normalized == "disabled":'
+          patch = "\n".join([
+              '    if normalized == "custom_hialex":',
+              "        custom_opts = [",
+              '            "CONFIG_WAKE_WORD_DISABLED=n",',
+              '            "CONFIG_USE_ESP_WAKE_WORD=n",',
+              '            "CONFIG_USE_AFE_WAKE_WORD=n",',
+              '            "CONFIG_USE_CUSTOM_WAKE_WORD=y",',
+              '            \'CONFIG_CUSTOM_WAKE_WORD="HI ALEX"\',
+              '            \'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="Hi Alex"\',
+              '            "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=15",',
+              '            "CONFIG_SR_MN_CN_NONE=y",',
+              '            "CONFIG_SR_MN_EN_NONE=n",',
+              '            "CONFIG_SR_MN_EN_MULTINET6_QUANT=y",',
+              '        ]',
+              '        return normalized, custom_opts, ["CONFIG_USE_CUSTOM_WAKE_WORD", "CONFIG_SR_MN_EN_MULTINET6_QUANT"]',
+              '',
+              '    if normalized == "disabled":',
+          ])
+          assert target in s, "target not found in scripts/build.py"
+          p.write_text(s.replace(target, patch, 1), encoding="utf-8")
+          EOF
+
       - name: Build variant
         shell: bash
         run: |
           source "$IDF_PATH/export.sh"
-          python scripts/build.py bread-compact-wifi --name "${{ matrix.variant }}" --language vi-VN --wake-word wn9_hilili_tts
+          python scripts/build.py bread-compact-wifi --name "${{ matrix.variant }}" --language vi-VN --wake-word custom_hialex --wake-word-display-name "Hi Alex"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
